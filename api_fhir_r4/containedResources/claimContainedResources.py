@@ -20,13 +20,13 @@ def _unique_resources(resources):
 def _claim_medications(model, field):
     resources = [claim_item.item for claim_item in _current_relations(model, field)]
     for claim_service in _current_relations(model, 'services'):
-        resources.extend(child.item for child in claim_service.items.all())
+        resources.extend(child.item for child in claim_service.items.filter(validity_to__isnull=True))
     return _unique_resources(resources)
 
 def _claim_activity_definitions(model, field):
     resources = [claim_service.service for claim_service in _current_relations(model, field)]
     for claim_service in _current_relations(model, 'services'):
-        resources.extend(child.service for child in claim_service.services.all())
+        resources.extend(child.service for child in claim_service.services.filter(validity_to__isnull=True))
 
     return _unique_resources(resources)
 

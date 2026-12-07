@@ -6,6 +6,29 @@ from api_fhir_r4.serializers import BaseFHIRSerializer, PatientSerializer, Group
     HealthFacilityOrganisationSerializer, ClaimAdminPractitionerSerializer, MedicationSerializer, \
     ActivityDefinitionSerializer, ClaimAdminPractitionerRoleSerializer
 
+def _current_relations(model, field):
+    return model.__getattribute__(field).filter(validity_to=None).all()
+
+def _unique_resources(resources):
+    unique = {}
+    for resource in resources:
+        if resource is not None:
+            key = getattr(resource, 'uuid', None) or getattr(resource, 'id', id(resource))
+            unique[key] = resource
+    return list(unique.values())
+
+def _claim_medications(model, field):
+    resources = [claim_item.item for claim_item in _current_relations(model, field)]
+    for claim_service in _current_relations(model, 'services'):
+        resources.extend(child.item for child in claim_service.items.all())
+    return _unique_resources(resources)
+
+def _claim_activity_definitions(model, field):
+    resources = [claim_service.service for claim_service in _current_relations(model, field)]
+    for claim_service in _current_relations(model, 'services'):
+        resources.extend(child.service for child in claim_service.services.all())
+
+    return _unique_resources(resources)
 
 class ClaimContainedResources(AbstractContainedResourceCollection):
     @classmethod
@@ -20,15 +43,9 @@ class ClaimContainedResources(AbstractContainedResourceCollection):
             ClaimAdminPractitionerSerializer: ContainedResourceDefinition('admin', 'Practitioner'),
             ClaimAdminPractitionerRoleSerializer: ContainedResourceDefinition('admin', 'PractitionerRole'),
             MedicationSerializer: ContainedResourceDefinition(
-                'items', 'Medication',
-                lambda model, field: [
-                    item.item for item in model.__getattribute__(field).filter(validity_to=None).all()
-                ]
+                'items', 'Medication', _claim_medications
             ),
             ActivityDefinitionSerializer: ContainedResourceDefinition(
-                'services', 'ActivityDefinition',
-                lambda model, field: [
-                    service.service for service in model.__getattribute__(field).filter(validity_to=None).all()
-                ]
+                'services', 'ActivityDefinition', _claim_activity_definitions
             ),
         }

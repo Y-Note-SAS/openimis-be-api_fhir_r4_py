@@ -5,7 +5,9 @@ from location.models import HealthFacility
 from location.test_helpers import create_test_village, create_test_health_facility
 from medical.test_helpers import create_test_item, create_test_service
 from api_fhir_r4.configurations import R4IdentifierConfig
-
+from claim.models import ClaimServiceItem, ClaimServiceService
+from api_fhir_r4.converters.claimConverter import ClaimConverter
+from api_fhir_r4.serializers.claimSerializer import ClaimSerializer
 from api_fhir_r4.tests import GenericTestMixin, LocationTestMixin
 from api_fhir_r4.utils import TimeUtils
 from claim.models import Claim, ClaimItem, ClaimService
@@ -188,3 +190,52 @@ class ClaimResponseTestMixin(GenericTestMixin):
         self.assertEqual(self._PRICE_ASKED, fhir_obj.total[0].amount.value)
         self.assertEqual(str(self.test_claim_admin.uuid), fhir_obj.requestor.identifier.value)
         self.assertEqual(str(self.test_insuree.uuid), fhir_obj.patient.identifier.value)
+
+    def test_claim_service_sub_items_and_sub_services_round_trip(self):
+        ClaimServiceItem.objects.create(
+            claim_service=self.test_service,
+            item=self.test_item,
+            qty_displayed=4,
+            qty_provided=3,
+            price_asked=125.50,
+        )
+        ClaimServiceService.objects.create(
+            claim_service=self.test_service,
+            service=self.test_service.service,
+            qty_displayed=2,
+            qty_provided=1,
+            price_asked=250.00,
+        )
+
+        fhir_claim = ClaimConverter.to_fhir_obj(self.test_claim)
+        fhir_service = next(
+            item for item in fhir_claim.item
+            if item.category.text == 'service'
+        )
+
+        self.assertEqual(2, len(fhir_service.detail))
+        self.assertEqual(3, fhir_service.detail[0].quantity.value)
+        self.assertEqual(125.50, fhir_service.detail[0].unitPrice.value)
+        qty_asked_extension = ClaimConverter.get_fhir_extension_by_url(
+            fhir_service.detail[0].extension,
+            ClaimConverter._get_service_child_extension_url('qty-asked'),
+        )
+        self.assertEqual(4, qty_asked_extension.valueQuantity.value)
+
+        imis_claim = ClaimConverter.to_imis_obj(
+            fhir_claim.dict(), self._ADMIN_AUDIT_USER_ID
+        )
+        serializer = ClaimSerializer()
+        services_payload = serializer._ClaimSerializer__claim_provisions_to_dict(
+            imis_claim.submit_services, []
+        )
+
+        self.assertEqual(1, len(services_payload))
+        self.assertEqual(1, len(services_payload[0]['service_item_set']))
+        self.assertEqual(1, len(services_payload[0]['service_service_set']))
+        self.assertEqual(4, services_payload[0]['service_item_set'][0]['qty_asked'])
+        self.assertEqual(3, services_payload[0]['service_item_set'][0]['qty_provided'])
+        self.assertEqual(125.50, services_payload[0]['service_item_set'][0]['price_asked'])
+        self.assertEqual(2, services_payload[0]['service_service_set'][0]['qty_asked'])
+        self.assertEqual(1, services_payload[0]['service_service_set'][0]['qty_provided'])
+        self.assertEqual(250.00, services_payload[0]['service_service_set'][0]['price_asked'])

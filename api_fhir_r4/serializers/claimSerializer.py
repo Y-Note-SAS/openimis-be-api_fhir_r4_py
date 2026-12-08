@@ -26,12 +26,21 @@ class ClaimSerializer(ContainedContentSerializerMixin, BaseFHIRSerializer):
     contained_resources = ClaimContainedResources
 
     def fhir_object_reference_fields(self, fhir_obj: FHIRClaim) -> List[FHIRAbstractModel]:
-        return [
-            fhir_obj.patient,
-            fhir_obj.provider,
-            fhir_obj.enterer,
-            *[item.extension[0].valueReference for item in fhir_obj.item]
-        ]
+        references = [fhir_obj.patient, fhir_obj.provider, fhir_obj.enterer]
+        child_reference_url = ClaimConverter._get_service_child_extension_url('reference')
+
+        for item in fhir_obj.item or []:
+            if item.extension:
+                references.append(item.extension[0].valueReference)
+
+            for detail in item.detail or []:
+                reference_extension = ClaimConverter.get_fhir_extension_by_url(
+                    detail.extension or [], child_reference_url
+                )
+                if reference_extension and reference_extension.valueReference:
+                    references.append(reference_extension.valueReference)
+
+        return [reference for reference in references if reference is not None]
 
     def create(self, validated_data):
         from_contained = self._create_or_update_contained(self.initial_data)
@@ -93,7 +102,9 @@ class ClaimSerializer(ContainedContentSerializerMixin, BaseFHIRSerializer):
         # dict and then uses process_items_relations or process_services_relations to create actual items.
         out = []
         for x in list_of_provisions:
-            dict_ = x.__dict__
+            # Copy the model attributes: do not mutate the ClaimItem/ClaimService
+            # instance while preparing the submission payload.
+            dict_ = dict(x.__dict__)
             dict_.pop('_state', None)
             if isinstance(x, ClaimItem):
                 dict_['item_id'] = \
@@ -101,6 +112,10 @@ class ClaimSerializer(ContainedContentSerializerMixin, BaseFHIRSerializer):
             elif isinstance(x, ClaimService):
                 dict_['service_id'] = \
                     self.__get_contained_medical_provision(contained_items, dict_) or dict_['service_id']
+                # Do not assign to Django reverse-relation descriptors on ClaimService.
+                # These payload keys are consumed by ClaimSubmitService service hooks.
+                dict_['service_item_set'] = dict_.pop('_fhir_service_item_set', [])
+                dict_['service_service_set'] = dict_.pop('_fhir_service_service_set', [])
             else:
                 raise AttributeError(F"Medical provision {x} is not ClaimItem nor ClaimService")
 

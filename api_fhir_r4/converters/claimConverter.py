@@ -349,10 +349,25 @@ class ClaimConverter(BaseFHIRConverter, ReferenceConverterMixin):
 
     @classmethod
     def build_fhir_items_for_imis_items(cls, fhir_claim, imis_claim, reference_type):
-        for claim_item in imis_claim.items.filter(validity_to=None).all():
+        claim_items = imis_claim.items.filter(
+            validity_to=None
+        ).select_related(
+            'item'
+        ).prefetch_related(
+            'items__item',
+            'services__service'
+        )
+
+        for claim_item in claim_items:
             if claim_item:
                 item_type = R4ClaimConfig.get_fhir_claim_item_code()
-                cls.build_fhir_item(fhir_claim, claim_item.item.code, item_type, claim_item, reference_type)
+                cls.build_fhir_item(
+                    fhir_claim,
+                    claim_item.item.code,
+                    item_type,
+                    claim_item,
+                    reference_type
+                )
 
     @classmethod
     def get_imis_items_for_claim(cls, imis_claim):
@@ -384,10 +399,25 @@ class ClaimConverter(BaseFHIRConverter, ReferenceConverterMixin):
 
     @classmethod
     def build_fhir_items_for_imis_services(cls, fhir_claim, imis_claim, reference_type):
-        for claim_service in imis_claim.services.filter(validity_to=None).all():
+        claim_services = imis_claim.services.filter(
+            validity_to=None
+        ).select_related(
+            'service'
+        ).prefetch_related(
+            'items__item',
+            'services__service'
+        )
+
+        for claim_service in claim_services:
             if claim_service:
                 item_type = R4ClaimConfig.get_fhir_claim_service_code()
-                cls.build_fhir_item(fhir_claim, claim_service.service.code, item_type, claim_service, reference_type)
+                cls.build_fhir_item(
+                    fhir_claim,
+                    claim_service.service.code,
+                    item_type,
+                    claim_service,
+                    reference_type
+                )
 
     @classmethod
     def get_imis_services_for_claim(cls, imis_claim):

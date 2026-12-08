@@ -26,7 +26,8 @@ from fhir.resources.R4B.attachment import Attachment
 from fhir.resources.R4B.extension import Extension
 from fhir.resources.R4B.period import Period
 from fhir.resources.R4B.reference import Reference
-from fhir.resources.R4B.claim import ClaimDiagnosis, ClaimSupportingInfo, ClaimItem as FHIRClaimItem
+from fhir.resources.R4B.claim import ClaimDiagnosis, ClaimSupportingInfo, ClaimItem as FHIRClaimItem, \
+    ClaimItemDetail as FHIRClaimItemDetail
 
 from api_fhir_r4.utils import TimeUtils, FhirUtils, DbManagerUtils
 
@@ -377,6 +378,7 @@ class ClaimConverter(BaseFHIRConverter, ReferenceConverterMixin):
         elif item_type == R4ClaimConfig.get_fhir_claim_service_code():
             activity_definition = cls.build_activity_definition_extension(claim_item, reference_type)
             fhir_item.extension.append(activity_definition)
+            fhir_item.detail = cls.build_fhir_service_details(claim_item, reference_type)
 
         fhir_claim.item.append(fhir_item)
 
@@ -393,6 +395,61 @@ class ClaimConverter(BaseFHIRConverter, ReferenceConverterMixin):
         if imis_claim and imis_claim.id:
             services = ClaimService.objects.filter(claim_id=imis_claim.id)
         return services
+
+    @classmethod
+    def _get_service_child_extension_url(cls, extension_name):
+        base = GeneralConfiguration.get_system_base_url()
+        return urljoin(base, f'StructureDefinition/claim-service-child-{extension_name}')
+
+    @classmethod
+    def build_fhir_quantity_extension(cls, value, url):
+        extension = Extension.construct()
+        extension.url = url
+        extension.valueQuantity = cls.build_fhir_quantity(value)
+        return extension
+
+    @classmethod
+    def build_fhir_service_detail(cls, child, resource, resource_type, sequence, reference_type):
+        detail = FHIRClaimItemDetail.construct()
+        detail.sequence = sequence
+        detail.productOrService = cls.build_simple_codeable_concept(resource.code)
+        detail.quantity = cls.build_fhir_quantity(child.qty_provided)
+        detail.unitPrice = cls.build_fhir_money(child.price_asked)
+
+        reference = cls.build_fhir_resource_reference(
+            resource, type=resource_type, reference_type=reference_type
+        )
+        detail.extension = [
+            cls.build_fhir_reference_extension(
+                reference, cls._get_service_child_extension_url('reference')
+            )
+        ]
+        detail.extension.append(
+            cls.build_fhir_quantity_extension(
+                child.qty_displayed, cls._get_service_child_extension_url('qty-asked')
+            )
+        )
+        return detail
+
+    @classmethod
+    def build_fhir_service_details(cls, claim_service, reference_type):
+        details = []
+        sequence = 1
+
+        for child in claim_service.items.all():
+            if child.item:
+                details.append(cls.build_fhir_service_detail(
+                    child, child.item, 'Medication', sequence, reference_type
+                ))
+                sequence += 1
+
+        for child in claim_service.services.all():
+            if child.service:
+                details.append(cls.build_fhir_service_detail(
+                    child, child.service, 'ActivityDefinition', sequence, reference_type
+                ))
+                sequence += 1
+        return details    
 
     @classmethod
     def build_medication_extension(cls, item, reference_type):
@@ -419,7 +476,7 @@ class ClaimConverter(BaseFHIRConverter, ReferenceConverterMixin):
                 if category == R4ClaimConfig.get_fhir_claim_item_code():
                     cls.build_imis_submit_item(imis_items, item, fhir_claim, audit_user_id)
                 elif category == R4ClaimConfig.get_fhir_claim_service_code():
-                    cls.build_imis_submit_service(imis_services, item, fhir_claim, audit_user_id)
+                    cls.build_imis_submit_service(imis_services, item, fhir_claim, audit_user_id, errors)
                 else:
                     cls.valid_condition(True, _('Unknown item category: `%s`') % category, errors)
 
@@ -442,7 +499,7 @@ class ClaimConverter(BaseFHIRConverter, ReferenceConverterMixin):
         imis_items.append(claim_item)
 
     @classmethod
-    def build_imis_submit_service(cls, imis_services, fhir_item, fhir_claim, audit_user_id):
+    def build_imis_submit_service(cls, imis_services, fhir_item, fhir_claim, audit_user_id, errors=None):
         claim_service = ClaimService(
             qty_provided=cls.get_fhir_item_qty_provided(fhir_item),
             price_asked=cls.get_fhir_item_price_asked(fhir_item),
@@ -452,6 +509,68 @@ class ClaimConverter(BaseFHIRConverter, ReferenceConverterMixin):
                 audit_user_id)
         )
         claim_service.code = claim_service.service.code
+
+        # These attributes are consumed by ClaimSerializer and then by
+        # ClaimSubmitService.process_services_relations().
+        claim_service._fhir_service_item_set = []
+        claim_service._fhir_service_service_set = []
+        reference_url = cls._get_service_child_extension_url('reference')
+        qty_asked_url = cls._get_service_child_extension_url('qty-asked')
+
+        for detail in fhir_item.detail or []:
+            reference_extension = cls.get_fhir_extension_by_url(
+                detail.extension or [], reference_url
+            )
+            if not reference_extension or not reference_extension.valueReference:
+                continue
+
+            child_reference = reference_extension.valueReference
+            resource_type = child_reference.type
+            if not resource_type and child_reference.reference:
+                resource_type = child_reference.reference.lstrip('#').split('/', 1)[0]
+
+            if resource_type == 'Medication':
+                child_resource = get_from_contained_or_by_reference(
+                    child_reference, fhir_claim.contained, MedicationConverter, audit_user_id
+                )
+                code_key = 'sub_item_code'
+                target = claim_service._fhir_service_item_set
+            elif resource_type == 'ActivityDefinition':
+                child_resource = get_from_contained_or_by_reference(
+                    child_reference, fhir_claim.contained, ActivityDefinitionConverter, audit_user_id
+                )
+                code_key = 'sub_service_code'
+                target = claim_service._fhir_service_service_set
+            else:
+                if errors is not None:
+                    errors.append(_('Unsupported claim service child reference type: %(type)s') % {
+                        'type': resource_type
+                    })
+                continue
+
+            if child_resource is None:
+                if errors is not None:
+                    errors.append(_('Unable to resolve claim service child reference %(ref)s') % {
+                        'ref': child_reference.reference
+                    })
+                continue
+
+            qty_asked_extension = cls.get_fhir_extension_by_url(
+                detail.extension or [], qty_asked_url
+            )
+            qty_asked = None
+            if qty_asked_extension and qty_asked_extension.valueQuantity:
+                qty_asked = qty_asked_extension.valueQuantity.value
+            if qty_asked is None:
+                qty_asked = 0
+
+            target.append({
+                code_key: child_resource.code,
+                'qty_asked': qty_asked,
+                'qty_provided': detail.quantity.value if detail.quantity else None,
+                'price_asked': detail.unitPrice.value if detail.unitPrice else None,
+            })
+
         imis_services.append(claim_service)
 
     @classmethod
